@@ -1,0 +1,528 @@
+name: Build ARUN APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Create the ARUN app files
+        run: |
+          cat > README.md <<'ARUN_EOF'
+          # ARUN - Android voice assistant
+
+          A Siri-style voice assistant. Tap the glowing orb, speak, and ARUN answers out loud.
+
+          ## Build it (about 5 minutes)
+          1. Install Android Studio (free): https://developer.android.com/studio
+          2. Unzip this folder, then in Android Studio choose File > Open and pick the ARUN folder.
+          3. Wait for Gradle sync to finish. It downloads what it needs.
+          4. Plug in your Android phone (turn on Developer options and USB debugging), or use an emulator.
+          5. Press the green Run button. To get an APK to share: Build > Build Bundle(s) / APK(s) > Build APK(s).
+
+          ## What ARUN can do
+          - Time, date, battery level
+          - Timers and alarms (uses the phone's Clock app): "set a timer for 5 minutes", "set an alarm for 7:30 am"
+          - Open apps: "open WhatsApp", "open camera"
+          - Dial: "call 9876543210" (opens the dialer)
+          - Maps: "directions to the railway station", "petrol pump near me"
+          - YouTube: "play relaxing music"
+          - Math, jokes, coin flip, dice
+          - Anything else becomes a web search
+
+          ## Make it a real assistant (optional)
+          ARUN registers for the ASSIST action. On many phones: Settings > Apps > Default apps > Digital assistant app,
+          and pick ARUN if it is listed. Replacing the built-in assistant fully (hotword, lock screen) needs a
+          VoiceInteractionService, which is a good next step.
+
+          ## Get the APK without installing Android Studio
+          1. Create a free GitHub account and a new repository.
+          2. Upload everything in this folder (including the hidden .github folder) to the repository.
+          3. Open the Actions tab. "Build ARUN APK" runs by itself (about 5 minutes).
+          4. Open the finished run, download "ARUN-apk", unzip it, and copy app-debug.apk to your phone.
+          5. Tap the file to install. Android will ask you to allow "install unknown apps" once.
+          ARUN_EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'ARUN_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.nova.assistant"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.nova.assistant"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes { release { isMinifyEnabled = false } }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+          }
+          ARUN_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'ARUN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <queries>
+                  <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent>
+                  <intent><action android:name="android.speech.RecognitionService" /></intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+              </queries>
+
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.ARUN">
+                  <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <!-- Lets ARUN show up as an option for the "Assist" gesture on some phones -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.ASSIST" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          ARUN_EOF
+          mkdir -p app/src/main/java/com/nova/assistant
+          cat > app/src/main/java/com/nova/assistant/MainActivity.kt <<'ARUN_EOF'
+          package com.nova.assistant
+
+          import android.Manifest
+          import android.animation.ObjectAnimator
+          import android.app.SearchManager
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.BatteryManager
+          import android.os.Bundle
+          import android.provider.AlarmClock
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.view.Gravity
+          import android.view.View
+          import android.view.inputmethod.EditorInfo
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+          import java.text.DateFormat
+          import java.util.Date
+          import java.util.Locale
+          import kotlin.random.Random
+
+          class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
+
+              private lateinit var tts: TextToSpeech
+              private var ttsReady = false
+              private var recognizer: SpeechRecognizer? = null
+              private var listening = false
+              private var pulse: ObjectAnimator? = null
+
+              private lateinit var log: LinearLayout
+              private lateinit var scroll: ScrollView
+              private lateinit var status: TextView
+              private lateinit var input: EditText
+              private lateinit var orb: View
+
+              private val micPermission =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                      if (granted) startListening() else say("I need microphone permission to hear you. You can still type.")
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+                  log = findViewById(R.id.log)
+                  scroll = findViewById(R.id.scroll)
+                  status = findViewById(R.id.status)
+                  input = findViewById(R.id.input)
+                  orb = findViewById(R.id.orb)
+                  tts = TextToSpeech(this, this)
+
+                  orb.setOnClickListener {
+                      if (listening) stopListening()
+                      else if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startListening()
+                      else micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                  }
+                  findViewById<Button>(R.id.send).setOnClickListener { submitTyped() }
+                  input.setOnEditorActionListener { _, id, _ ->
+                      if (id == EditorInfo.IME_ACTION_SEND) { submitTyped(); true } else false
+                  }
+                  addBubble("Hi, I'm ARUN. Tap the orb and speak, or type below.", false)
+              }
+
+              override fun onInit(s: Int) {
+                  if (s == TextToSpeech.SUCCESS) {
+                      tts.language = Locale.getDefault()
+                      ttsReady = true
+                  }
+              }
+
+              // ---------- speech in ----------
+              private fun startListening() {
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      say("Speech recognition isn't available on this phone. You can type instead."); return
+                  }
+                  tts.stop()
+                  recognizer?.destroy()
+                  recognizer = SpeechRecognizer.createSpeechRecognizer(this).also { r ->
+                      r.setRecognitionListener(object : RecognitionListener {
+                          override fun onReadyForSpeech(p: Bundle?) { setListening(true) }
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(v: Float) {}
+                          override fun onBufferReceived(b: ByteArray?) {}
+                          override fun onEndOfSpeech() { setListening(false) }
+                          override fun onError(e: Int) {
+                              setListening(false)
+                              status.text = when (e) {
+                                  SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Didn't catch that. Tap and try again."
+                                  SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission needed."
+                                  else -> "Couldn't listen (error $e)."
+                              }
+                          }
+                          override fun onResults(b: Bundle?) {
+                              setListening(false)
+                              val text = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                              if (!text.isNullOrBlank()) handle(text)
+                          }
+                          override fun onPartialResults(b: Bundle?) {
+                              b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let { status.text = it }
+                          }
+                          override fun onEvent(t: Int, b: Bundle?) {}
+                      })
+                  }
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                  recognizer?.startListening(i)
+              }
+
+              private fun stopListening() { recognizer?.stopListening(); setListening(false) }
+
+              private fun setListening(on: Boolean) {
+                  listening = on
+                  status.text = if (on) "Listening…" else "Tap the orb and speak"
+                  pulse?.cancel()
+                  if (on) {
+                      pulse = ObjectAnimator.ofFloat(orb, "scaleX", 1f, 1.12f).apply {
+                          duration = 600; repeatCount = ObjectAnimator.INFINITE; repeatMode = ObjectAnimator.REVERSE
+                          addUpdateListener { orb.scaleY = orb.scaleX }
+                          start()
+                      }
+                  } else { orb.scaleX = 1f; orb.scaleY = 1f }
+              }
+
+              private fun submitTyped() {
+                  val t = input.text.toString().trim()
+                  if (t.isNotEmpty()) { input.setText(""); handle(t) }
+              }
+
+              // ---------- UI helpers ----------
+              private fun addBubble(text: String, mine: Boolean) {
+                  val tv = TextView(this).apply {
+                      this.text = text
+                      textSize = 15f
+                      setTextColor(0xFFEAF0FF.toInt())
+                      setPadding(36, 24, 36, 24)
+                      setBackgroundResource(if (mine) R.drawable.bubble_me else R.drawable.bubble_nova)
+                      layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                          gravity = if (mine) Gravity.END else Gravity.START
+                          topMargin = 14
+                          marginStart = if (mine) 120 else 0
+                          marginEnd = if (mine) 0 else 120
+                      }
+                  }
+                  log.addView(tv)
+                  scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+              }
+
+              private fun say(text: String) {
+                  addBubble(text, false)
+                  if (ttsReady) tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "arun")
+              }
+
+              // ---------- commands ----------
+              private fun handle(raw: String) {
+                  addBubble(raw, true)
+                  val t = raw.lowercase(Locale.getDefault()).trim().trimEnd('?', '!', '.')
+                  try { say(route(t)) } catch (e: Exception) { say("Sorry, I couldn't do that.") }
+              }
+
+              private fun route(t: String): String {
+                  Regex("^(hi|hello|hey)\\b").find(t)?.let { return "Hello! How can I help?" }
+                  if (Regex("(your name|who are you)").containsMatchIn(t)) return "I'm ARUN, your voice assistant."
+                  if ("how are you" in t) return "Doing great, thanks for asking!"
+                  if ("thank" in t) return "You're welcome!"
+
+                  if ("time" in t && Regex("(what|tell|current)").containsMatchIn(t))
+                      return "It's " + DateFormat.getTimeInstance(DateFormat.SHORT).format(Date()) + "."
+                  if (Regex("(what('s| is) (the )?(date|day)|today's date)").containsMatchIn(t))
+                      return "Today is " + DateFormat.getDateInstance(DateFormat.FULL).format(Date()) + "."
+                  if ("battery" in t) {
+                      val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
+                      return "Battery is at ${bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)} percent."
+                  }
+
+                  // timer / alarm (uses the phone's Clock app)
+                  Regex("(\\d+(?:\\.\\d+)?)\\s*(second|sec|minute|min|hour|hr)").find(t)?.let { m ->
+                      if ("timer" in t || "countdown" in t || "remind" in t) {
+                          val n = m.groupValues[1].toDouble()
+                          val unit = m.groupValues[2]
+                          val secs = (n * when { unit.startsWith("h") -> 3600; unit.startsWith("m") -> 60; else -> 1 }).toInt()
+                          startActivity(Intent(AlarmClock.ACTION_SET_TIMER)
+                              .putExtra(AlarmClock.EXTRA_LENGTH, secs).putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          return "Timer set for ${m.groupValues[1]} ${m.groupValues[2]}s."
+                      }
+                  }
+                  if ("alarm" in t) {
+                      Regex("(\\d{1,2})(?::|\\s)?(\\d{2})?\\s*(am|pm|a m|p m)?").find(t)?.let { m ->
+                          var h = m.groupValues[1].toInt()
+                          val min = m.groupValues[2].ifEmpty { "0" }.toInt()
+                          val ap = m.groupValues[3].replace(" ", "")
+                          if (ap == "pm" && h < 12) h += 12
+                          if (ap == "am" && h == 12) h = 0
+                          startActivity(Intent(AlarmClock.ACTION_SET_ALARM)
+                              .putExtra(AlarmClock.EXTRA_HOUR, h).putExtra(AlarmClock.EXTRA_MINUTES, min)
+                              .putExtra(AlarmClock.EXTRA_SKIP_UI, true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          return "Alarm set for %d:%02d.".format(h, min)
+                      }
+                      return "What time should I set the alarm for?"
+                  }
+
+                  // phone / apps / web
+                  Regex("^(?:call|dial|phone)\\s+(.+)").find(t)?.let { m ->
+                      val digits = m.groupValues[1].filter { it.isDigit() || it == '+' }
+                      if (digits.length >= 3) {
+                          startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$digits")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          return "Opening the dialer for $digits."
+                      }
+                      return "Please say the phone number you want to call."
+                  }
+                  Regex("^open\\s+(.+)").find(t)?.let { m ->
+                      val name = m.groupValues[1].trim()
+                      val pm = packageManager
+                      val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                      val hit = pm.queryIntentActivities(launcher, 0).firstOrNull {
+                          it.loadLabel(pm).toString().lowercase(Locale.getDefault()).contains(name)
+                      }
+                      val i = hit?.let { pm.getLaunchIntentForPackage(it.activityInfo.packageName) }
+                      return if (i != null) { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); "Opening $name." }
+                      else "I couldn't find an app called $name."
+                  }
+                  Regex("^(?:play|watch)\\s+(.+)").find(t)?.let { m ->
+                      val q = Uri.encode(m.groupValues[1].replace(" on youtube", ""))
+                      startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$q")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      return "Searching YouTube."
+                  }
+                  Regex("(?:directions to|navigate to|take me to|near me|nearby)\\s*(.*)").find(t)?.let { m ->
+                      val q = if (m.groupValues[1].isBlank()) t else m.groupValues[1]
+                      startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(q))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      return "Opening maps."
+                  }
+
+                  // fun + math
+                  if ("joke" in t) return listOf(
+                      "Why did the zombie skip the party? He had no body to go with.",
+                      "I told my phone a joke. It didn't laugh, it just crashed.",
+                      "Why was the math book sad? It had too many problems.").random()
+                  if (Regex("(flip a coin|heads or tails)").containsMatchIn(t)) return if (Random.nextBoolean()) "Heads." else "Tails."
+                  if (Regex("roll (a |an )?(die|dice)").containsMatchIn(t)) return "You rolled a ${Random.nextInt(1, 7)}."
+                  calc(t)?.let { return "That's $it." }
+
+                  // anything else: web search
+                  val q = t.removePrefix("search for ").removePrefix("search ").removePrefix("google ")
+                  startActivity(Intent(Intent.ACTION_WEB_SEARCH).putExtra(SearchManager.QUERY, q).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  return "Here's what I found on the web for $q."
+              }
+
+              // ---------- tiny math parser ----------
+              private fun calc(t: String): String? {
+                  val s = t.replace(",", "")
+                      .replace(Regex("(what's|what is|calculate|how much is|equals?)"), " ")
+                      .replace(Regex("multiplied by|times|\\bx\\b"), "*").replace(Regex("divided by|over"), "/")
+                      .replace("plus", "+").replace("minus", "-").replace(" ", "")
+                  if (!Regex("^[0-9+\\-*/().]+$").matches(s) || !s.any { it.isDigit() } || !s.drop(1).any { it in "+-*/" }) return null
+                  return try {
+                      var p = 0
+                      fun peek() = if (p < s.length) s[p] else '\u0000'
+                      lateinit var expr: () -> Double
+                      fun atom(): Double {
+                          if (peek() == '(') { p++; val v = expr(); p++; return v }
+                          if (peek() == '-') { p++; return -atom() }
+                          val st = p
+                          while (peek().isDigit() || peek() == '.') p++
+                          return s.substring(st, p).toDouble()
+                      }
+                      fun term(): Double {
+                          var v = atom()
+                          while (peek() == '*' || peek() == '/') { val o = s[p++]; val r = atom(); v = if (o == '*') v * r else v / r }
+                          return v
+                      }
+                      expr = {
+                          var v = term()
+                          while (peek() == '+' || peek() == '-') { val o = s[p++]; val r = term(); v = if (o == '+') v + r else v - r }
+                          v
+                      }
+                      val r = expr()
+                      if (r.isNaN() || r.isInfinite()) null else if (r % 1.0 == 0.0) r.toLong().toString() else "%.6f".format(r).trimEnd('0').trimEnd('.')
+                  } catch (e: Exception) { null }
+              }
+
+              override fun onDestroy() {
+                  recognizer?.destroy()
+                  tts.shutdown()
+                  super.onDestroy()
+              }
+          }
+          ARUN_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bubble_me.xml <<'ARUN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#5B6BFF" />
+              <corners android:radius="18dp" android:bottomRightRadius="4dp" />
+          </shape>
+          ARUN_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bubble_nova.xml <<'ARUN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#171B30" />
+              <stroke android:width="1dp" android:color="#2A3158" />
+              <corners android:radius="18dp" android:bottomLeftRadius="4dp" />
+          </shape>
+          ARUN_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/orb.xml <<'ARUN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+              <gradient android:type="radial" android:gradientRadius="120dp" android:centerX="0.35" android:centerY="0.3"
+                  android:startColor="#00D4FF" android:centerColor="#6A5CFF" android:endColor="#FF4FD8" />
+          </shape>
+          ARUN_EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/activity_main.xml <<'ARUN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="vertical" android:fitsSystemWindows="true" android:background="#06070D">
+
+              <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:gravity="center" android:paddingTop="14dp" android:text="ARUN"
+                  android:textColor="#8D97B5" android:textSize="15sp" android:letterSpacing="0.4" />
+
+              <FrameLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingTop="22dp">
+                  <View android:id="@+id/orb" android:layout_width="170dp" android:layout_height="170dp"
+                      android:layout_gravity="center_horizontal" android:background="@drawable/orb"
+                      android:clickable="true" android:focusable="true" android:contentDescription="Talk to ARUN" />
+              </FrameLayout>
+
+              <TextView android:id="@+id/status" android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:gravity="center" android:padding="14dp" android:text="Tap the orb and speak"
+                  android:textColor="#8D97B5" android:textSize="14sp" />
+
+              <ScrollView android:id="@+id/scroll" android:layout_width="match_parent" android:layout_height="0dp"
+                  android:layout_weight="1" android:paddingHorizontal="12dp">
+                  <LinearLayout android:id="@+id/log" android:layout_width="match_parent"
+                      android:layout_height="wrap_content" android:orientation="vertical" />
+              </ScrollView>
+
+              <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:orientation="horizontal" android:padding="10dp">
+                  <EditText android:id="@+id/input" android:layout_width="0dp" android:layout_height="wrap_content"
+                      android:layout_weight="1" android:hint="Ask ARUN…" android:imeOptions="actionSend"
+                      android:inputType="text" android:textColor="#EAF0FF" android:textColorHint="#6D7694" />
+                  <Button android:id="@+id/send" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:text="Send" />
+              </LinearLayout>
+          </LinearLayout>
+          ARUN_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'ARUN_EOF'
+          <resources>
+              <string name="app_name">ARUN</string>
+          </resources>
+          ARUN_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/themes.xml <<'ARUN_EOF'
+          <resources>
+              <style name="Theme.ARUN" parent="Theme.Material3.Dark.NoActionBar">
+                  <item name="android:windowBackground">#06070D</item>
+                  <item name="android:statusBarColor">#06070D</item>
+                  <item name="android:navigationBarColor">#06070D</item>
+              </style>
+          </resources>
+          ARUN_EOF
+          cat > build.gradle.kts <<'ARUN_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          ARUN_EOF
+          cat > gradle.properties <<'ARUN_EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          ARUN_EOF
+          mkdir -p gradle/wrapper
+          cat > gradle/wrapper/gradle-wrapper.properties <<'ARUN_EOF'
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          ARUN_EOF
+          cat > settings.gradle.kts <<'ARUN_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "ARUN"
+          include(":app")
+          ARUN_EOF
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ARUN-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
